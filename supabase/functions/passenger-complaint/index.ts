@@ -12,6 +12,7 @@
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import postgres from "https://esm.sh/postgres@3.4.4";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, {
   prepare: false,
@@ -366,6 +367,33 @@ async function handleAttachments(id: string, body: any): Promise<Response> {
 
 // ─── Server ─────────────────────────────────────────────────────────────
 
+async function handleSignUrl(id: string, body: any): Promise<Response> {
+  if (!body.identity) return err("Missing identity");
+  const path = String(body.path ?? "");
+  if (!path || path.includes("..") || path.startsWith("/")) return err("Invalid path");
+  // Files are stored as <identity>/<complaint-id>/<uuid>.<ext>; only this complaint's own files qualify.
+  const prefix = String(body.identity).replace(/[^a-zA-Z0-9_-]/g, "_") + "/" + id + "/";
+  if (!path.startsWith(prefix)) return err("Attachment not found", 404);
+  try {
+    const rows = await sql`
+      select attachments from passenger_complaints
+      where id = ${id}::uuid and reporter_identity = ${body.identity}
+      limit 1
+    `;
+    if (rows.length === 0) return err("Complaint not found", 404);
+    const list = Array.isArray(rows[0].attachments) ? rows[0].attachments : [];
+    if (!list.some((a: any) => a && a.path === path)) return err("Attachment not found", 404);
+    const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+      auth: { persistSession: false },
+    });
+    const { data, error } = await admin.storage.from("complaint-attachments").createSignedUrl(path, 3600);
+    if (error || !data?.signedUrl) return err("Could not create download link", 500);
+    return ok({ success: true, url: data.signedUrl });
+  } catch (e: any) {
+    return err(e?.message ?? "Internal error", 500);
+  }
+}
+
 serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -408,6 +436,11 @@ serve(async (req: Request) => {
         const body = await parseJsonBody(req);
         if (!body) return err("Invalid JSON body");
         return await handleAttachments(id, body);
+      }
+      if (req.method === "POST" && action === "signurl") {
+        const body = await parseJsonBody(req);
+        if (!body) return err("Invalid JSON body");
+        return await handleSignUrl(id, body);
       }
     }
 

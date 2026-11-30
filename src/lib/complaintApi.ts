@@ -252,39 +252,21 @@ export async function uploadComplaintAttachment(
 export async function getAttachmentSignedUrl(
   path: string
 ): Promise<{ success: boolean; url?: string; error?: string }> {
-  const url = `${SUPABASE_URL}/storage/v1/object/sign/${STORAGE_BUCKET}/${path}`;
-
+  // Path format: <identity-prefix>/<complaint-id>/<uuid>.<ext>
+  const complaintId = path.split("/")[1];
+  if (!complaintId) return { success: false, error: "Invalid attachment path" };
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        apikey: ANON_KEY,
-        Authorization: `Bearer ${ANON_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ expiresIn: 3600 }),
-    });
-
-    if (!res.ok) {
-      return { success: false, error: `Signed URL failed (${res.status})` };
-    }
-
-    const json = (await res.json()) as { signedURL?: string };
-    if (!json.signedURL) {
-      return { success: false, error: "No signed URL in response" };
-    }
-
-    // Signed URL path is relative — prepend origin
-    const fullUrl = `${SUPABASE_URL}/storage/v1${json.signedURL}`;
-    return { success: true, url: fullUrl };
+    const r = (await post(`/${complaintId}/signurl`, {
+      identity: getPassengerIdentity(),
+      path,
+    })) as { success: boolean; url?: string; error?: string };
+    return r && r.success && r.url
+      ? { success: true, url: r.url }
+      : { success: false, error: (r && r.error) || "Could not load attachment" };
   } catch (e: unknown) {
-    return {
-      success: false,
-      error: e instanceof Error ? e.message : "Network error getting signed URL",
-    };
+    return { success: false, error: e instanceof Error ? e.message : "Network error" };
   }
 }
-
 /**
  * Update the complaint's attachments array on the server.
  */
