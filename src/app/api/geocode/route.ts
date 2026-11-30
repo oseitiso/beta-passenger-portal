@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getCloudflareContext } from "@opennextjs/cloudflare";
 
 // Server-only. Never expose OPENCAGE_API_KEY to the client.
 // Route: GET /api/geocode?lat=...&lng=...
@@ -20,7 +21,7 @@ export async function GET(req: NextRequest) {
   const lat = parseFloat(searchParams.get("lat") ?? "");
   const lng = parseFloat(searchParams.get("lng") ?? "");
 
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
     return NextResponse.json(
       { error: "Missing or invalid lat/lng" },
       { status: 400 }
@@ -37,6 +38,31 @@ export async function GET(req: NextRequest) {
         "X-Cache": "HIT-MEM",
       },
     });
+  }
+
+    // Protect the OpenCage quota: cap the in-memory cache, and rate-limit
+  // lookups that miss it (60 per minute per client IP, via the Cloudflare binding).
+  if (memCache.size > 5000) memCache.clear();
+  try {
+    const { env } = getCloudflareContext();
+    const limiter = (env as unknown as {
+      GEOCODE_LIMITER?: { limit: (o: { key: string }) => Promise<{ success: boolean }> };
+    }).GEOCODE_LIMITER;
+    if (limiter) {
+      const ip =
+        req.headers.get("cf-connecting-ip") ??
+        req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+        "unknown";
+      const { success } = await limiter.limit({ key: ip });
+      if (!success) {
+        return NextResponse.json(
+          { error: "Too many requests", short: null, full: null },
+          { status: 429, headers: { "Retry-After": "60" } }
+        );
+      }
+    }
+  } catch {
+    // limiter unavailable (for example in local development): do not block
   }
 
   const apiKey = process.env.OPENCAGE_API_KEY;

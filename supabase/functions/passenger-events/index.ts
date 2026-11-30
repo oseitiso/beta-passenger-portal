@@ -6,8 +6,7 @@
 // RPC (which runs with service-role privileges).
 //
 // Publicly callable — no anon key required, matching the pattern used by
-// passenger-api. Rate limited implicitly by Supabase's Edge Function
-// concurrency, and further protected by strict input validation and by
+// passenger-api. Rate limited per client IP (300 events per minute, via public.rl_hit), and further protected by strict input validation and by
 // capping string lengths on the SQL side.
 //
 // POST body:
@@ -61,7 +60,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 const SENTRY_DSN = Deno.env.get("SENTRY_DSN") ?? "";
 const SENTRY_ENV = Deno.env.get("SENTRY_ENVIRONMENT") ?? "production";
 const FN_NAME = "passenger-events";
-const FN_VERSION = "1.0.1";
+const FN_VERSION = "1.0.2";
 let sentryWindowStart = 0;
 let sentrySent = 0;
 
@@ -179,6 +178,27 @@ Deno.serve(async (req) => {
   }
 
   try {
+    // Per-client rate limit: 300 events per minute per IP. Fails open, so a
+    // limiter fault is reported but never blocks event logging.
+    const clientIp = (
+      req.headers.get("cf-connecting-ip") ??
+      req.headers.get("x-forwarded-for")?.split(",")[0] ??
+      "unknown"
+    ).trim();
+    const limiter = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+    const { data: allowed, error: rlError } = await limiter.rpc("rl_hit", {
+      p_key: `events:${clientIp}`,
+      p_limit: 300,
+      p_window_seconds: 60,
+    });
+    if (rlError) {
+      reportToSentry(rlError.message, undefined, { rpc: "rl_hit" });
+    } else if (allowed === false) {
+      return jsonResponse({ success: false, error: "Too many requests" }, 429);
+    }
+
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return jsonResponse({ success: false, error: "Invalid JSON body" }, 400);
