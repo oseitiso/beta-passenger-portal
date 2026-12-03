@@ -488,6 +488,18 @@ export default function MapPage() {
   }, [arrivalAlert]);
   const lastAlertRef = useRef<string | null>(null);
 
+  // Browser tab title: urgent states get a "(1)" prefix, like an unread count.
+  useEffect(() => {
+    const b = activeBooking ?? recentlyEndedBooking;
+    let title = "B-ETA - Live Buses";
+    if (b && b.pickup_disruption_flag === true) title = "(1) Trip disrupted - B-ETA";
+    else if (arrivalAlert === "arrived") title = "(1) Your bus has arrived - B-ETA";
+    else if (arrivalAlert === "approaching") title = "(1) Your bus is approaching - B-ETA";
+    else if (activeBooking && activeBooking.handoff_status === "PICKED_UP") title = "On board - B-ETA";
+    else if (activeBooking && activeBooking.handoff_status === "ACCEPTED") title = "Bus on the way - B-ETA";
+    document.title = title;
+  }, [activeBooking, recentlyEndedBooking, arrivalAlert]);
+
   useEffect(() => {
     if (!activeBooking || activeBooking.handoff_status !== "ACCEPTED") {
       setArrivalAlert(null);
