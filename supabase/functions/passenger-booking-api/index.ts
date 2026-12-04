@@ -309,7 +309,8 @@ async function lookupBooking(
         t.vehicle_id,
         r.name as route_name,
         r.origin as route_origin,
-        r.destination as route_destination
+        r.destination as route_destination,
+        public.route_segment_fare(t.route_id, h.from_stop_id, h.to_stop_id) as fare_per_seat
       from booking_handoffs h
       left join stops fs on fs.id = h.from_stop_id
       left join stops ts on ts.id = h.to_stop_id
@@ -420,7 +421,8 @@ async function handleRecover(body: any): Promise<Response> {
         p.disruption_flag as pickup_disruption_flag,
         t.trip_code,
         r.origin as route_origin,
-        r.destination as route_destination
+        r.destination as route_destination,
+        public.route_segment_fare(t.route_id, h.from_stop_id, h.to_stop_id) as fare_per_seat
       from booking_handoffs h
       left join stops fs on fs.id = h.from_stop_id
       left join stops ts on ts.id = h.to_stop_id

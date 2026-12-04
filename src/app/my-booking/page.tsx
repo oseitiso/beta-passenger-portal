@@ -549,6 +549,11 @@ function StatusBanner({ booking, tick }: { booking: BookingDetail; tick: number;
   const remainingClock = `${remainingMin}:${String(remainingSec % 60).padStart(2, "0")}`;
   const boardingName = booking.from_stop_name ?? booking.route_origin ?? "your stop";
   const alightingName = booking.to_stop_name ?? booking.route_destination ?? "your destination";
+  const fareEach = Number((booking as any).fare_per_seat);
+  const cashSeats = Number((booking as any).requested_seats) || 1;
+  const cashDue: string | null = Number.isFinite(fareEach) && fareEach > 0
+    ? `P${(fareEach * cashSeats).toFixed(2)}${cashSeats > 1 ? ` (${cashSeats} seats)` : ""}`
+    : null;
 
   if (status === "PENDING") {
     return (
@@ -568,7 +573,7 @@ function StatusBanner({ booking, tick }: { booking: BookingDetail; tick: number;
         <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0 text-green-400" />
         <div className="flex-1">
           <div className="text-sm font-semibold text-green-200">Driver confirmed your seat</div>
-          <div className="mt-0.5 text-xs text-green-300/70">Head to <span className="font-medium">{boardingName}</span>. Show the PIN below to the driver when the bus arrives.</div>
+          <div className="mt-0.5 text-xs text-green-300/70">Head to <span className="font-medium">{boardingName}</span>. Show the PIN below to the driver when the bus arrives{cashDue !== null && <> and pay <span className="font-semibold text-green-200">{cashDue}</span> in cash to the conductor on board</>}.</div>
         </div>
       </div>
     );
