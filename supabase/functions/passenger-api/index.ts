@@ -744,16 +744,22 @@ serve(async (req: Request) => {
       const dataUrl = rows[0]?.logo ?? "";
       const m = dataUrl.match(/^data:(image\/(?:png|jpeg));base64,(.+)$/);
       if (!m) return err("Logo not found", 404);
+      // The logo lives at a fixed address, so make the browser re-check it on
+      // every view (no-cache) and download it again only when its ETag changed.
+      const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(dataUrl));
+      const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const etag = `"${hex}"`;
+      const logoHeaders = { ...corsHeaders, "Cache-Control": "public, no-cache", ETag: etag };
+      const ifNoneMatch = req.headers.get("if-none-match") ?? "";
+      if (ifNoneMatch.split(",").some((t) => t.trim().replace(/^W\//, "") === etag)) {
+        return new Response(null, { status: 304, headers: logoHeaders });
+      }
       const bin = atob(m[2]);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       return new Response(bytes, {
         status: 200,
-        headers: {
-          ...corsHeaders,
-          "Content-Type": m[1],
-          "Cache-Control": "public, max-age=3600",
-        },
+        headers: { ...logoHeaders, "Content-Type": m[1] },
       });
     }
 
