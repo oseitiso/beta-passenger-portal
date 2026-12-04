@@ -573,7 +573,7 @@ function StatusBanner({ booking, tick }: { booking: BookingDetail; tick: number;
         <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0 text-green-400" />
         <div className="flex-1">
           <div className="text-sm font-semibold text-green-200">Driver confirmed your seat</div>
-          <div className="mt-0.5 text-xs text-green-300/70">Head to <span className="font-medium">{boardingName}</span>. Show the PIN below to the driver when the bus arrives{cashDue !== null && <> and pay <span className="font-semibold text-green-200">{cashDue}</span> in cash to the conductor on board</>}.</div>
+          <div className="mt-0.5 text-xs text-green-300/70">Head to <span className="font-medium">{boardingName}</span>. Show the PIN below to the conductor when the bus arrives{cashDue !== null && <> and pay <span className="font-semibold text-green-200">{cashDue}</span> in cash to the conductor on board</>}.</div>
         </div>
       </div>
     );
