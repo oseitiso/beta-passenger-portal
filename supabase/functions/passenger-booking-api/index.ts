@@ -107,8 +107,10 @@ function ok(body: unknown, status = 200) {
 
 function err(message: string, status = 400, extra?: unknown, report = true) {
   if (status >= 500 && report) reportToSentry(message);
+  // Server errors can carry raw database or runtime text. It is logged above, never sent to the client.
+  const clientMessage = status >= 500 ? "Something went wrong. Please try again." : message;
   return new Response(
-    JSON.stringify({ success: false, error: message, ...(extra as object) }),
+    JSON.stringify({ success: false, error: clientMessage, ...(extra as object) }),
     {
       status,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
