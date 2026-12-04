@@ -1,15 +1,22 @@
--- Enforce route direction and live bus position at booking submission.
-create or replace function public.is_segment_bookable(
-  p_trip_id uuid,
-  p_from_lat numeric,
-  p_from_lng numeric,
-  p_to_lat numeric,
-  p_to_lng numeric
-)
-returns jsonb
-language plpgsql
-stable
-as $function$
+-- Booking request path, as it runs on the live database.
+-- Captured from the live database on 2026-12-04 so it is under version control.
+-- request_booking(): passenger-facing wrapper (operator visibility, stop pick-up/drop-off flags, seat selection);
+--   it hands over to request_booking_core().
+-- request_booking_core(): identity, active-booking and cooldown checks, trip lock, stale bus position check
+--   (5 minutes), segment check through is_segment_bookable(), then the reservation.
+-- is_segment_bookable(): route direction, bus not already past the boarding stop, at least 5 minutes away.
+-- Supersedes the draft 20261017000200_booking_segment_integrity.sql (moved to supabase/sql/superseded/), which
+--   defined a 9-argument request_booking that no longer exists live: the live 9-argument function is
+--   request_booking_core.
+-- Depends on objects defined elsewhere (not in this repo yet): build_passenger_identity(),
+--   check_passenger_cooldown(), create_handoff_reservation_workflow(), generate_booking_reference(),
+--   vehicle_current_state, booking_seats, booking_events, and PostGIS.
+
+CREATE OR REPLACE FUNCTION public.is_segment_bookable(p_trip_id uuid, p_from_lat numeric, p_from_lng numeric, p_to_lat numeric, p_to_lng numeric)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+AS $function$
 declare
   v_route_id uuid;
   v_polyline_geom geometry;
@@ -85,25 +92,15 @@ begin
 end;
 $function$;
 
-revoke all on function public.is_segment_bookable(uuid, numeric, numeric, numeric, numeric) from public, anon, authenticated;
-grant execute on function public.is_segment_bookable(uuid, numeric, numeric, numeric, numeric) to service_role;
+revoke all on function public.is_segment_bookable(uuid, numeric, numeric, numeric, numeric) from public, anon;
+grant execute on function public.is_segment_bookable(uuid, numeric, numeric, numeric, numeric) to authenticated, service_role;
 
-create or replace function public.request_booking(
-  p_trip_id uuid,
-  p_from_stop_id uuid,
-  p_to_stop_id uuid,
-  p_requested_seats integer,
-  p_user_id uuid default null,
-  p_anonymous_id text default null,
-  p_passenger_name text default null,
-  p_passenger_phone text default null,
-  p_preferred_seat integer default null
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path to 'public', 'extensions'
-as $function$
+CREATE OR REPLACE FUNCTION public.request_booking_core(p_trip_id uuid, p_from_stop_id uuid, p_to_stop_id uuid, p_requested_seats integer, p_user_id uuid DEFAULT NULL::uuid, p_anonymous_id text DEFAULT NULL::text, p_passenger_name text DEFAULT NULL::text, p_passenger_phone text DEFAULT NULL::text, p_preferred_seat integer DEFAULT NULL::integer)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions'
+AS $function$
 declare
   v_identity text;
   v_cooldown jsonb;
@@ -150,6 +147,7 @@ begin
     return jsonb_build_object('success', false, 'error', 'Passenger is in cooldown', 'cooldown', v_cooldown);
   end if;
 
+  -- Lock the trip while checking live eligibility and creating the reservation.
   select * into v_trip from public.trips where id = p_trip_id for update;
   if not found then return jsonb_build_object('success', false, 'error', 'Trip not found'); end if;
   if v_trip.status <> 'IN_PROGRESS' then
@@ -229,5 +227,117 @@ begin
 end;
 $function$;
 
-revoke all on function public.request_booking(uuid, uuid, uuid, integer, uuid, text, text, text, integer) from public, anon, authenticated;
-grant execute on function public.request_booking(uuid, uuid, uuid, integer, uuid, text, text, text, integer) to service_role;
+revoke all on function public.request_booking_core(uuid, uuid, uuid, integer, uuid, text, text, text, integer) from public, anon, authenticated;
+grant execute on function public.request_booking_core(uuid, uuid, uuid, integer, uuid, text, text, text, integer) to service_role;
+
+CREATE OR REPLACE FUNCTION public.request_booking(p_trip_id uuid, p_from_stop_id uuid, p_to_stop_id uuid, p_requested_seats integer, p_user_id uuid DEFAULT NULL::uuid, p_anonymous_id text DEFAULT NULL::text, p_passenger_name text DEFAULT NULL::text, p_passenger_phone text DEFAULT NULL::text, p_preferred_seat integer DEFAULT NULL::integer, p_seat_ids uuid[] DEFAULT NULL::uuid[])
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions'
+AS $function$
+declare
+  v_result     jsonb;
+  v_handoff_id uuid;
+  v_seats      uuid[];
+  v_from_ord   integer;
+  v_to_ord     integer;
+  v_route_id   uuid;
+begin
+  -- NEW: operator hidden from the passenger portal by Control Tower
+  if exists (
+    select 1
+      from public.trips tv
+      join public.operators ov on ov.id = tv.operator_id
+     where tv.id = p_trip_id
+       and coalesce(ov.passenger_visible, true) = false
+  ) then
+    return jsonb_build_object('success', false,
+      'error', 'This operator is not accepting new bookings right now.');
+  end if;
+
+  -- operator rules: pick-up and drop-off flags on the route stops
+  select t.route_id into v_route_id from public.trips t where t.id = p_trip_id;
+  if v_route_id is not null then
+    if exists (select 1 from public.route_stops rs
+                where rs.route_id = v_route_id and rs.stop_id = p_from_stop_id)
+       and not exists (select 1 from public.route_stops rs
+                where rs.route_id = v_route_id and rs.stop_id = p_from_stop_id
+                  and coalesce(rs.is_boarding, true)) then
+      return jsonb_build_object('success', false,
+        'error', 'Passengers cannot board at this stop. Choose another boarding stop.');
+    end if;
+    if exists (select 1 from public.route_stops rs
+                where rs.route_id = v_route_id and rs.stop_id = p_to_stop_id)
+       and not exists (select 1 from public.route_stops rs
+                where rs.route_id = v_route_id and rs.stop_id = p_to_stop_id
+                  and coalesce(rs.is_dropoff, true)) then
+      return jsonb_build_object('success', false,
+        'error', 'Passengers cannot get off at this stop. Choose another destination.');
+    end if;
+  end if;
+
+  select coalesce(array_agg(distinct t.s), '{}'::uuid[])
+    into v_seats
+    from unnest(coalesce(p_seat_ids, '{}'::uuid[])) as t(s);
+
+  if cardinality(v_seats) > 0 and cardinality(v_seats) <> p_requested_seats then
+    return jsonb_build_object('success', false,
+      'error', 'The number of selected seats does not match the number of seats requested');
+  end if;
+
+  v_result := public.request_booking_core(
+    p_trip_id, p_from_stop_id, p_to_stop_id, p_requested_seats,
+    p_user_id, p_anonymous_id, p_passenger_name, p_passenger_phone, p_preferred_seat
+  );
+
+  if coalesce((v_result->>'success')::boolean, false) is not true then
+    return v_result;
+  end if;
+
+  if cardinality(v_seats) > 0 then
+    v_handoff_id := (v_result->>'handoff_id')::uuid;
+
+    select rf.stop_order, rt.stop_order
+      into v_from_ord, v_to_ord
+      from public.trips t
+      join public.route_stops rf on rf.route_id = t.route_id and rf.stop_id = p_from_stop_id
+      join public.route_stops rt on rt.route_id = t.route_id and rt.stop_id = p_to_stop_id
+     where t.id = p_trip_id;
+    if v_from_ord is null or v_to_ord is null or v_from_ord >= v_to_ord then
+      v_from_ord := null;
+      v_to_ord := null;
+    end if;
+
+    delete from public.booking_seats bs
+     using public.booking_handoffs h
+     where h.id = bs.booking_id
+       and bs.trip_id = p_trip_id
+       and bs.seat_id = any (v_seats)
+       and h.status::text in ('CANCELLED', 'EXPIRED', 'DECLINED', 'NO_SHOW');
+
+    delete from public.booking_seats bs
+     where bs.trip_id = p_trip_id
+       and bs.seat_id = any (v_seats)
+       and not exists (select 1 from public.booking_handoffs h where h.id = bs.booking_id);
+
+    insert into public.booking_seats (booking_id, seat_id, trip_id, from_order, to_order)
+    select v_handoff_id, t.s, p_trip_id, v_from_ord, v_to_ord
+      from unnest(v_seats) as t(s);
+  end if;
+
+  return v_result;
+
+exception
+  when unique_violation or exclusion_violation then
+    return jsonb_build_object('success', false, 'error', 'One or more selected seats are already taken.');
+  when others then
+    if sqlerrm = 'SEATS_TAKEN' then
+      return jsonb_build_object('success', false, 'error', 'One or more selected seats are already taken.');
+    end if;
+    return jsonb_build_object('success', false, 'error', sqlerrm);
+end;
+$function$;
+
+revoke all on function public.request_booking(uuid, uuid, uuid, integer, uuid, text, text, text, integer, uuid[]) from public, anon, authenticated;
+grant execute on function public.request_booking(uuid, uuid, uuid, integer, uuid, text, text, text, integer, uuid[]) to service_role;
