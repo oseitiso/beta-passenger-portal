@@ -107,7 +107,7 @@ function pickRotatedFit(map: L.Map, pts: [number, number][]): boolean {
   const route = ((Math.atan2(yy, xx) / rad) + 360) % 360;
 
   // Direction that should point up the screen: travel up, travel to the right, travel to the left.
-  const ups = [route, route - 90, route + 90];
+  const ups = [route];
   const baseCenter = L.latLngBounds(pts).getCenter();
   let best: { z: number; bearing: number; center: L.LatLng } | null = null;
 
