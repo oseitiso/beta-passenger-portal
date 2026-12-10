@@ -17,6 +17,7 @@ import "leaflet.markercluster/dist/MarkerCluster.css";
 import "leaflet.markercluster/dist/MarkerCluster.Default.css";
 import "leaflet.markercluster";
 import L from "leaflet";
+import "leaflet-rotate";
 import type { PublicBus, PublicStop } from "@/lib/passengerApi";
 import type {
   PublicRouteShape,
@@ -76,16 +77,138 @@ function MapFocusController({ bus, focusVersion }: { bus: PublicBus | null | und
   return null;
 }
 
+type RotatableMap = L.Map & {
+  setBearing?: (deg: number) => void;
+  getBearing?: () => number;
+};
+
 /**
- * When a booking is accepted, zoom the map to the passenger's route once:
- * boarding stop to drop-off stop (or bus to drop-off once on board). It runs
- * once per booking, so the passenger can still pan and zoom freely afterwards.
+ * Rotate the map so the route runs up the screen (or across it on a wide
+ * screen), whichever lets the whole route be shown at the larger zoom.
+ * Uses the map's own projection, so it works for any rotation direction.
+ */
+function pickRotatedFit(map: L.Map, pts: [number, number][]): boolean {
+  const m = map as RotatableMap;
+  if (typeof m.setBearing !== "function" || pts.length < 2) return false;
+  const size = map.getSize();
+  const pad = 70;
+  const availW = size.x - pad * 2;
+  const availH = size.y - pad * 2;
+  if (availW <= 0 || availH <= 0) return false;
+
+  const rad = Math.PI / 180;
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const dLng = (last[1] - first[1]) * rad;
+  const yy = Math.sin(dLng) * Math.cos(last[0] * rad);
+  const xx =
+    Math.cos(first[0] * rad) * Math.sin(last[0] * rad) -
+    Math.sin(first[0] * rad) * Math.cos(last[0] * rad) * Math.cos(dLng);
+  const route = ((Math.atan2(yy, xx) / rad) + 360) % 360;
+
+  // Direction that should point up the screen: travel up, travel to the right, travel to the left.
+  const ups = [route, route - 90, route + 90];
+  const baseCenter = L.latLngBounds(pts).getCenter();
+  let best: { z: number; bearing: number; center: L.LatLng } | null = null;
+
+  for (const up of ups) {
+    const bearing = (((-up) % 360) + 360) % 360;
+    m.setBearing(bearing);
+    for (let z = 14; z >= 2; z--) {
+      map.setView(baseCenter, z, { animate: false });
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of pts) {
+        const c = map.latLngToContainerPoint(p);
+        if (c.x < minX) minX = c.x;
+        if (c.y < minY) minY = c.y;
+        if (c.x > maxX) maxX = c.x;
+        if (c.y > maxY) maxY = c.y;
+      }
+      if (maxX - minX <= availW && maxY - minY <= availH) {
+        const target = L.point(
+          size.x / 2 + ((minX + maxX) / 2 - size.x / 2),
+          size.y / 2 + ((minY + maxY) / 2 - size.y / 2)
+        );
+        const center = map.containerPointToLatLng(target);
+        if (!best || z > best.z) best = { z, bearing, center };
+        break;
+      }
+    }
+  }
+
+  if (!best) {
+    m.setBearing(0);
+    return false;
+  }
+  m.setBearing(best.bearing);
+  map.setView(best.center, best.z, { animate: false });
+  return true;
+}
+
+/** Small compass button, shown only while the map is rotated. Tap to turn north back up. */
+function NorthButton() {
+  const map = useMap();
+  useEffect(() => {
+    const m = map as RotatableMap;
+    if (typeof m.setBearing !== "function" || typeof m.getBearing !== "function") return undefined;
+    const ctl = new L.Control({ position: "topright" });
+    let btn: HTMLButtonElement | null = null;
+    const sync = () => {
+      if (!btn) return;
+      const b = m.getBearing ? m.getBearing() : 0;
+      const off = Math.abs(((b + 180) % 360) - 180) < 1;
+      btn.style.display = off ? "none" : "flex";
+      const svg = btn.firstChild as HTMLElement | null;
+      if (svg) svg.style.transform = "rotate(" + b + "deg)";
+    };
+    ctl.onAdd = () => {
+      const el = L.DomUtil.create("button", "") as HTMLButtonElement;
+      btn = el;
+      el.type = "button";
+      el.setAttribute("aria-label", "Turn map to north");
+      el.style.cssText =
+        "width:44px;height:44px;border-radius:12px;border:1px solid rgba(0,0,0,.2);background:#fff;" +
+        "box-shadow:0 2px 8px rgba(0,0,0,.25);align-items:center;justify-content:center;cursor:pointer;padding:0;display:none";
+      el.innerHTML =
+        '<svg viewBox="0 0 24 24" width="26" height="26" style="transition:transform .2s">' +
+        '<path d="M12 2 L17 13 L12 11 L7 13 Z" fill="#dc2626"/>' +
+        '<path d="M12 22 L17 13 L12 11 L7 13 Z" fill="#6b7280"/></svg>';
+      L.DomEvent.disableClickPropagation(el);
+      L.DomEvent.on(el, "click", () => {
+        if (m.setBearing) m.setBearing(0);
+      });
+      sync();
+      return el;
+    };
+    ctl.addTo(map);
+    map.on("rotate", sync);
+    return () => {
+      map.off("rotate", sync);
+      ctl.remove();
+    };
+  }, [map]);
+  return null;
+}
+
+/**
+ * When a booking is accepted, show the passenger's route once: boarding stop
+ * to drop-off stop (or bus to drop-off once on board). The map is turned so
+ * the whole route fits on screen. It runs once per booking, so the passenger
+ * can still pan and zoom freely afterwards. Without a booking the map is
+ * turned back to north.
  */
 function BookedRouteFit({ fitKey, points }: { fitKey: string | null; points: [number, number][] }) {
   const map = useMap();
   const pointsRef = useRef(points);
   pointsRef.current = points;
   const doneRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (fitKey) return;
+    const m = map as RotatableMap;
+    if (m.getBearing && m.setBearing && Math.abs(m.getBearing()) > 0.5) m.setBearing(0);
+    doneRef.current = null;
+  }, [fitKey, map]);
 
   useEffect(() => {
     if (!fitKey || doneRef.current === fitKey) return undefined;
@@ -96,7 +219,7 @@ function BookedRouteFit({ fitKey, points }: { fitKey: string | null; points: [nu
       map.invalidateSize({ animate: false });
       if (pts.length === 1) {
         map.flyTo(pts[0], 13, { duration: 1.2 });
-      } else {
+      } else if (!pickRotatedFit(map, pts)) {
         map.fitBounds(L.latLngBounds(pts), { padding: [70, 70], maxZoom: 14, animate: true });
       }
     }, 500);
@@ -105,7 +228,6 @@ function BookedRouteFit({ fitKey, points }: { fitKey: string | null; points: [nu
 
   return null;
 }
-
 function MapResizeController({ layoutKey }: { layoutKey?: string | number }) {
   const map = useMap();
   const rafRef = useRef<number | null>(null);
@@ -534,6 +656,7 @@ export function PassengerMap({
 
   return (
     <MapContainer
+        {...({ rotate: true, bearing: 0, touchRotate: false, shiftKeyRotate: false, rotateControl: false } as object)}
       center={DEFAULT_CENTER}
       zoom={DEFAULT_ZOOM}
       zoomControl={false}
@@ -597,6 +720,7 @@ export function PassengerMap({
       )))}
 
       <MapFocusController bus={focusBus} focusVersion={focusVersion} />
+      <NorthButton />
       <BookedRouteFit fitKey={fitKey} points={fitPoints} />
       <MapResizeController layoutKey={layoutKey} />
 
