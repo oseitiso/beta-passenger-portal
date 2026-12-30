@@ -197,7 +197,7 @@ export function BusList({
           </div>
         ) : showBusEmptyState ? (
           <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-            <Bus className="mb-2 h-8 w-8 text-neutral-600" />
+            <img src="/beta-empty-coach-grey.png" alt="" style={{ width: 67, height: 'auto', margin: '0 auto' }} />
             <p className="text-sm font-medium text-neutral-400">
               {stale ? "No buses were on the road at the last update" : "No buses on the road right now"}
             </p>
